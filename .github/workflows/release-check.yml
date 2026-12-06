@@ -1,0 +1,127 @@
+# The release workflow's steps on a pull request that changes them (docs/54), with no tag and nothing created: the
+# notes, the zip (made twice, which must come out the same) and the game-file check of what it holds.
+name: Release dry run
+
+on:
+  pull_request:
+    paths:
+      - 'tools/release/**'
+      - '.github/workflows/release*.yml'
+      - 'ps3recomp.pin'
+      - 'VERSION'
+      - 'recomplauncher.json'
+      # what the player's download takes from the tree (tools/release/player-files.txt)
+      - 'scripts/**'
+      - 'tools/setup/**'
+      - 'port/insn_hooks.txt'
+      - 'port/regions/**'
+      - 'port/compat/**'
+      - 'port/data/pso_index/**'
+      - 'port/des_game_module.cpp'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new commit on the pull request cancels the run it replaces.
+concurrency:
+  group: release-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dry-run:
+    name: Package without releasing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Release notes
+        run: |
+          python tools/release/changelog.py --out dist/notes.md
+          cat dist/notes.md
+
+      # With stand-ins for host.yml's des_host.exe folder and its Linux host folder: the player's zip and the Linux
+      # tarball are made around them the same way, and the program must land at the top of its tree under its name
+      # (the Linux one executable), FFmpeg's DLLs and licence beside the Windows one, setup's files in setup/, and
+      # none of the rest of the tree; the maps go in the symbols zip.
+      - name: Package, twice
+        run: |
+          mkdir -p host/licenses/ffmpeg host-linux/licenses/vkd3d && printf 'stand-in' > host/des_host.exe
+          printf 'stand-in' > host/des_host.map && printf 'stand-in' > host-linux/des_host.map
+          printf 'stand-in' > host/avcodec-62.dll && printf 'stand-in' > host/avutil-60.dll
+          printf 'stand-in' > host/avformat-62.dll && printf 'stand-in' > host/swresample-6.dll
+          printf 'stand-in' > host/licenses/ffmpeg/COPYING.LGPLv2.1
+          printf 'stand-in' > host-linux/des_host && printf 'stand-in' > host-linux/libvkd3d.so.1
+          for lib in avcodec.so.62 avformat.so.62 swresample.so.6 avutil.so.60; do
+            printf 'stand-in' > "host-linux/lib$lib"
+          done
+          printf 'stand-in' > host-linux/licenses/vkd3d/LICENSE
+          mkdir -p host/licenses/dobby host-linux/licenses/dobby
+          printf 'stand-in' > host/licenses/dobby/LICENSE && printf 'stand-in' > host-linux/licenses/dobby/LICENSE
+          for out in dist dist2; do
+            python tools/release/package.py build --rev HEAD --host host/des_host.exe --linux-host host-linux \
+              --out "$out" --dry-run
+          done
+          cmp dist/SHA256SUMS dist2/SHA256SUMS
+          cat dist/SHA256SUMS
+          name=$(python tools/release/package.py name)   # the downloads' name (package.py's NAME)
+          # The players' downloads again under the earlier name: the same bytes, in SHA256SUMS too (docs/130).
+          for end in windows.zip linux.tar.xz; do
+            new=$(cd dist && ls $name-*-$end)
+            old="DemonsSoulsRecomp${new#$name}"
+            cmp "dist/$new" "dist/$old"
+            (cd dist && grep -qxF "$(sha256sum "$old")" SHA256SUMS)
+          done
+          program=$(tr -d '\r\n' < PRODUCT_NAME)
+          unzip -l dist/$name-*-windows.zip | grep -E " $name-[^/]+/$program\.exe\$"
+          unzip -l dist/$name-*-windows.zip | grep -E " $name-[^/]+/setup/tools/setup/run_setup\.py\$"
+          ! unzip -l dist/$name-*-windows.zip | grep -E " $name-[^/]+/(port|ps3recomp|scripts|tools|des_host)"
+          unzip -l dist/$name-*-symbols.zip | grep -E '/windows/des_host\.map$'
+          unzip -l dist/$name-*-symbols.zip | grep -E '/linux/des_host\.map$'
+          # FFmpeg's four libraries (the movies; mods' music and sound files need avformat and swresample too) and
+          # the licences beside each program, Dobby's among them (native plugins' hooks, compiled into both).
+          for dll in avcodec-62 avformat-62 swresample-6 avutil-60; do
+            unzip -l dist/$name-*-windows.zip | grep -E " $name-[^/]+/$dll\.dll\$"
+          done
+          unzip -l dist/$name-*-windows.zip | grep -E " $name-[^/]+/licenses/dobby/LICENSE\$"
+          for so in avcodec.so.62 avformat.so.62 swresample.so.6 avutil.so.60; do
+            tar -tJf dist/$name-*-linux.tar.xz | grep -E "^$name-[^/]+/lib$so\$"
+          done
+          tar -tJf dist/$name-*-linux.tar.xz | grep -E "^$name-[^/]+/licenses/dobby/LICENSE\$"
+          unzip -l dist/$name-*-windows.zip | grep -E " $name-[^/]+/licenses/ffmpeg/COPYING\.LGPLv2\.1\$"
+          unzip -p dist/$name-*-windows.zip '*/release-files.txt' | grep -x 'avutil-60.dll'
+          unzip -p dist/$name-*-windows.zip '*/release-info.txt' | grep -x "exe=$program.exe"
+          # RecompLauncher's file beside the program, in both downloads (docs/166).
+          unzip -l dist/$name-*-windows.zip | grep -E " $name-[^/]+/recomplauncher\.json\$"
+          tar -tJf dist/$name-*-linux.tar.xz | grep -E "^$name-[^/]+/recomplauncher\.json\$"
+          tar -tvJf dist/$name-*-linux.tar.xz | grep -E "^-rwxr-xr-x .* $name-[^/]+/$program\$"
+          tar -tvJf dist/$name-*-linux.tar.xz | grep -E " $name-[^/]+/licenses/vkd3d/LICENSE\$"
+          tar -xOJf dist/$name-*-linux.tar.xz --wildcards '*/release-files.txt' | grep -x "$program"
+          # The lift's tools from the packaged tree: each starts (what it imports is there), and the names they find
+          # in the fork's modules are the same as from the whole tree.
+          mkdir unpacked && unzip -q dist/$name-*-windows.zip -d unpacked
+          tree=$(echo unpacked/$name-*/setup)
+          for s in ps3recomp/tools/ppu_loader ps3recomp/tools/ppu_lifter ps3recomp/tools/spu_lifter \
+                   ps3recomp/tools/lift_prx ps3recomp/tools/gen_hle_nids scripts/build_spu scripts/build_libsre; do
+            python "$tree/$s.py" --help > /dev/null
+          done
+          python dist/stage/$name-*/ps3recomp/tools/gen_hle_nids.py --all --out names-whole.cpp
+          python "$tree/ps3recomp/tools/gen_hle_nids.py" --all --out names-packaged.cpp
+          cmp names-whole.cpp names-packaged.cpp
+
+      - name: Third-party sources
+        run: python tools/release/third_party_sources.py --check
+
+      - name: No game-derived files in the package
+        run: |
+          if [ -f .github/scripts/check_game_files.py ]; then
+            python .github/scripts/check_game_files.py --dir dist/stage
+          else
+            echo "::notice::.github/scripts/check_game_files.py is not on this branch yet; skipped"
+          fi

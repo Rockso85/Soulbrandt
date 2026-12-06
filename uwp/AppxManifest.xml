@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+    xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+    xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+    xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+    IgnorableNamespaces="uap rescap">
+
+  <Identity
+      Name="Soulbrandt"
+      Publisher="CN=SoulbrandtDev"
+      Version="1.0.8.83"
+      ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>Soulbrandt</DisplayName>
+    <PublisherDisplayName>Soulbrandt</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <!-- The exe links the UWP CRT (/MD against the store libs): without this framework package the loader cannot
+         resolve vcruntime140_app.dll and activation fails before any of our code runs. -->
+    <TargetDeviceFamily Name="Windows.Universal" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+    <PackageDependency
+        Name="Microsoft.VCLibs.140.00"
+        MinVersion="14.0.30035.0"
+        Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <!-- EntryPoint is mandatory when Executable is set, and the shell activates it as a COM class: the build must be
+         /ZW so the module registers a real activation factory (a bare wWinMain exe fails with "The app didn't start"). -->
+    <Application Id="App"
+        Executable="Soulbrandt.exe"
+        EntryPoint="Soulbrandt.App">
+      <uap:VisualElements
+          DisplayName="Soulbrandt"
+          Description="Demon's Souls, statically recompiled"
+          BackgroundColor="#000000"
+          Square150x150Logo="Assets\Square150x150Logo.png"
+          Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <Capability Name="internetClient" />
+    <rescap:Capability Name="runFullTrust" />
+    <!-- The asset tree is on the console's external drive (E:\Soulbrandt). Microsoft documents broadFileSystemAccess
+         as unsupported on Xbox, but the dev-mode homebrew ports ship this trio and read E:\ with plain Win32 file
+         APIs, which is what the runtime's VFS does. -->
+    <rescap:Capability Name="broadFileSystemAccess" />
+    <uap:Capability Name="removableStorage" />
+    <rescap:Capability Name="expandedResources" />
+  </Capabilities>
+</Package>

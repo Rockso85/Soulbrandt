@@ -1,0 +1,1228 @@
+# Builds des_host.exe, the half of the split build (docs/57) with no game code in it, the way players will
+# get it (docs/85): the Visual C++ runtime and the C++ library linked in, the UCRT of Windows 10 and 11
+# used as a DLL. Then it checks that the exe imports no Visual C++ runtime DLL and uploads it. CI never has
+# the lift, so des_boot.exe and des_game.dll are not built here.
+#
+# It needs a ps3recomp.pin commit with the DLL split (PS3RECOMP_GAME_SPLIT), the static runtime
+# (PS3RECOMP_STATIC_CRT and the /MT form of boot_main.cpp's getenv cache, docs/85 2.3) and the header
+# split (ps3emu/ppu_lift.h, the fixed part of the lift's header, which the host's sources include; docs/85 4).
+name: Host exe
+
+on:
+  push:
+    branches: [ master ]
+    paths-ignore: [ 'docs/**', '**.md' ]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:   # release.yml: the exe of the player's zip, built from the tag
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-${{ github.ref }}
+  cancel-in-progress: true
+
+# FFmpeg's release tarball of tag n8.1.3 (commit 1041abdc962f4cc4f394aa8de9dc5236c0c3b9e7, a signed tag): the tag's
+# files plus VERSION. Both hosts' FFmpeg is built from it (host-linux, ffmpeg-windows), and the third-party-sources
+# release holds the same archive (tools/release/third_party_sources.py, docs/54 section 8.6).
+env:
+  FFMPEG_VERSION: 8.1.3
+  FFMPEG_SIZE: '11732036'
+  FFMPEG_SHA256: 7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3
+  # libusb's release archive, which ps3recomp's cmake/libusb_dep.cmake builds libusb-1.0.dll from (the Windows host
+  # ships it, for SDL3's Switch 2 controllers over USB). The same two values as that file's pin, checked when the
+  # artifact is staged; the third-party-sources release holds the archive (LGPL 2.1, like FFmpeg).
+  LIBUSB_VERSION: 1.0.30
+  LIBUSB_SHA256: fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf
+
+jobs:
+  # FFmpeg for the Windows host's movies and mods' sound files: libavcodec with only the MPEG-2 video decoder and its
+  # parser, and for mods the open formats' (VP8, VP9, Opus, Vorbis, FLAC, PCM), libavformat with only their readers
+  # (WebM/Matroska, Ogg, FLAC, WAV; files only, no network), libswresample and libavutil, as DLLs beside
+  # des_host.exe (avcodec-62.dll, avformat-62.dll, swresample-6.dll, avutil-60.dll). The runtime opens them when a
+  # movie starts or a mod's sound file plays (PS3RECOMP_FFMPEG_RUNTIME); without them the movies use Windows' own
+  # decoder, which needs the Microsoft Store's MPEG-2 Video Extension, and a mod's FLAC, Ogg or Opus is silent.
+  # Built here, on Linux, with mingw-w64's cross compiler, from the same release as host-linux's: LGPL 2.1 or later,
+  # nothing from the system, Windows' own threads (no winpthread DLL) and GCC's runtime linked in. The
+  # DLLs import only Windows' own DLLs (the check below); their C runtime is msvcrt.dll, which every Windows has.
+  # Only FFmpeg's own functions cross between them and the host, never a C runtime object.
+  ffmpeg-windows:
+    name: FFmpeg DLLs for des_host.exe (mingw-w64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      FFMPEG_DIR: ${{ github.workspace }}/ffmpeg-windows   # no checkout in this job: the workspace is empty
+    steps:
+      - name: Restore FFmpeg
+        id: ffmpeg-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.FFMPEG_DIR }}
+          key: ffmpeg-windows-${{ env.FFMPEG_SHA256 }}-mingw-ubuntu-24.04-v3
+
+      - name: Install the cross compiler
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 nasm
+          x86_64-w64-mingw32-gcc-win32 --version | head -n 1
+
+      # The Linux host's options (--disable-everything, then the decoders, parsers and readers), for mingw32, with the
+      # win32 thread model's compiler.
+      - name: Build FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors -o ffmpeg.tar.xz \
+            "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz"
+          [ "$(stat -c %s ffmpeg.tar.xz)" = "$FFMPEG_SIZE" ] || { echo "::error::ffmpeg.tar.xz has the wrong size"; exit 1; }
+          echo "$FFMPEG_SHA256  ffmpeg.tar.xz" | sha256sum -c -
+          tar xf ffmpeg.tar.xz
+          cd "ffmpeg-$FFMPEG_VERSION"
+          opts=(--enable-shared --disable-static --disable-programs --disable-doc --disable-autodetect
+                --disable-network --disable-everything --disable-avdevice --disable-avfilter --disable-swscale
+                --enable-decoder=mpeg2video,vp8,vp9,opus,vorbis,flac,pcm_s16le,pcm_s24le,pcm_f32le
+                --enable-parser=mpegvideo,vp8,vp9,opus,vorbis,flac
+                --enable-demuxer=matroska,ogg,flac,wav --enable-protocol=file)
+          cross=(--enable-cross-compile --target-os=mingw32 --arch=x86_64 --cross-prefix=x86_64-w64-mingw32-
+                 --cc=x86_64-w64-mingw32-gcc-win32 --enable-w32threads --extra-ldflags=-static-libgcc)
+          ./configure --prefix="$FFMPEG_DIR" "${opts[@]}" "${cross[@]}" | tee configure.txt
+          grep -qx 'License: LGPL version 2.1 or later' configure.txt \
+            || { echo "::error::FFmpeg is not configured as LGPL 2.1 or later"; exit 1; }
+          make -s -j"$(nproc)"
+          make -s install
+          mkdir -p "$FFMPEG_DIR/share/licenses/ffmpeg"
+          cp COPYING.LGPLv2.1 LICENSE.md CREDITS "$FFMPEG_DIR/share/licenses/ffmpeg/"
+          {
+            echo "FFmpeg $FFMPEG_VERSION, unchanged: libavcodec, libavformat, libswresample and libavutil, LGPL 2.1 or later."
+            echo "Source: ffmpeg-$FFMPEG_VERSION.tar.xz at https://github.com/JonathanDC64/Soulbrandt/releases/tag/third-party-sources,"
+            echo "the same archive as https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz (SHA-256 $FFMPEG_SHA256)."
+            echo "Configured with: ./configure ${opts[*]} ${cross[*]}"
+            echo "You may replace these DLLs with your own build of the same major versions."
+          } > "$FFMPEG_DIR/share/licenses/ffmpeg/README.txt"
+
+      - name: Save FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.FFMPEG_DIR }}
+          key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
+
+      # What players' PCs must have for the DLLs to load: Windows' own DLLs and FFmpeg's own, nothing else (a
+      # libwinpthread-1.dll or libgcc_s_*.dll here would be missing on every player's PC). objdump comes from the
+      # cross binutils; a cache hit skipped installing them, so install them for the check.
+      # avcodec imports swresample: FFmpeg's Opus decoder resamples with it, so swresample-*.dll ships with avcodec.
+      - name: What the DLLs import
+        run: |
+          command -v x86_64-w64-mingw32-objdump >/dev/null || {
+            sudo apt-get update; sudo apt-get install -y --no-install-recommends binutils-mingw-w64-x86-64; }
+          ls -la "$FFMPEG_DIR/bin"
+          bad=0
+          for dll in "$FFMPEG_DIR"/bin/avcodec-*.dll "$FFMPEG_DIR"/bin/avformat-*.dll "$FFMPEG_DIR"/bin/swresample-*.dll \
+                     "$FFMPEG_DIR"/bin/avutil-*.dll; do
+            [ -f "$dll" ] || { echo "::error::no $(basename "$dll")"; bad=1; continue; }
+            echo "$(basename "$dll"):"
+            for imp in $(x86_64-w64-mingw32-objdump -p "$dll" | sed -n 's/^[[:space:]]*DLL Name: //p'); do
+              case "${imp,,}" in
+                kernel32.dll|msvcrt.dll|bcrypt.dll|advapi32.dll|user32.dll|avutil-*.dll|avcodec-*.dll|swresample-*.dll) echo "  $imp" ;;
+                *) echo "::error::$(basename "$dll") imports $imp, which players do not have"; bad=1 ;;
+              esac
+            done
+          done
+          exit $bad
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ffmpeg-windows-${{ github.sha }}
+          path: |
+            ${{ env.FFMPEG_DIR }}/bin/*.dll
+            ${{ env.FFMPEG_DIR }}/include/
+            ${{ env.FFMPEG_DIR }}/share/licenses/
+          if-no-files-found: error
+          retention-days: 14
+
+  host:
+    name: des_host.exe (Windows, clang-cl, hybrid CRT)
+    needs: ffmpeg-windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0   # the version counts the commits since the last v tag (port/cmake/DesVersion.cmake)
+
+      # A fixed version, as in ci.yml. The lifter needs 3.10 or newer (its type hints).
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      # ps3recomp.pin names one commit of the fork (docs/54). DES_REQUIRE_PIN=ON below checks that the
+      # checkout is exactly that commit, and pin.yml checks that the commit is on the fork's master.
+      - name: Read the ps3recomp pin
+        id: pin
+        shell: python
+        run: |
+          import os, re, sys
+          keys = {}
+          with open("ps3recomp.pin", encoding="utf-8") as f:
+              for line in f:
+                  m = re.match(r"\s*(repo|tag|commit)\s*=\s*(\S*)", line)
+                  if m:
+                      keys[m.group(1)] = m.group(2)
+          repo = re.fullmatch(r"https://github\.com/([\w.-]+/[\w.-]+?)(?:\.git)?/?", keys.get("repo", ""))
+          commit = keys.get("commit", "")
+          if not repo or not re.fullmatch(r"[0-9a-f]{40}", commit):
+              print("::error file=ps3recomp.pin::needs repo=https://github.com/<owner>/<name> and a 40-digit commit=")
+              sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"repo={repo.group(1)}\ncommit={commit}\n")
+          print(f"ps3recomp: {repo.group(1)} at {commit}")
+
+      # port/CMakeLists.txt finds ps3recomp beside port/ (PS3RECOMP_DIR defaults to ../ps3recomp), as on a
+      # developer's PC. The port's .gitignore leaves /ps3recomp/ out.
+      - name: Check out the pinned ps3recomp
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ steps.pin.outputs.repo }}
+          ref: ${{ steps.pin.outputs.commit }}
+          path: ps3recomp
+          persist-credentials: false
+
+      # clang-cl compiles, but needs the MSVC headers and libraries (the static Visual C++ runtime among
+      # them) and the Windows SDK (ucrt.lib) on the path.
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Install Ninja
+        run: choco install ninja --version=1.13.2 --allow-downgrade -y --no-progress
+
+      # LLVM's own 22.1.8, first on the path (.github/actions/llvm-windows): the runner's clang-cl is 20.1.8, which
+      # the runner's MSVC C++ library refuses from its 14.52 on.
+      - uses: ./.github/actions/llvm-windows
+
+      # docs/54 section 5.4: CI on the LLVM that players get (22.1.8), failing on any other.
+      - name: Show toolchain
+        shell: bash
+        run: |
+          clang-cl --version
+          lld-link --version
+          cmake --version
+          ninja --version
+          v=$(clang-cl --version | sed -n 's/.*clang version \([0-9][0-9.]*\).*/\1/p' | head -n 1)
+          if [ "$v" != "22.1.8" ]; then
+            echo "::error::clang-cl $v, not the 22.1.8 of the player builds (docs/54 5.4)"
+            exit 1
+          fi
+
+      # The ffmpeg-windows job's DLLs, headers and licence files.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ffmpeg-windows-${{ github.sha }}
+          path: ${{ runner.temp }}/ffmpeg
+
+      # sccache (as in ps3recomp's CI): every CMake configure below takes it from CMAKE_<LANG>_COMPILER_LAUNCHER, so
+      # the runtime's and des_host's compiles that did not change come from the newest master entry; it is saved
+      # from master pushes only, one key per commit. Never on a release tag: a player's exe is compiled afresh.
+      # Nothing here compiles with /Zi (DES_DEBUG_INFO is off), which sccache could not cache.
+      - name: sccache
+        id: sccache
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        shell: bash
+        env:
+          SCCACHE_VERSION: v0.18.0
+          SCCACHE_ARCHIVE_SIZE: '9694400'
+          SCCACHE_ARCHIVE_SHA256: 8965c74d5e8a225244f741e18ad2f3f504f48228dc1bac948fc22761a348363d
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors -o sccache.zip \
+            "https://github.com/mozilla/sccache/releases/download/$SCCACHE_VERSION/sccache-$SCCACHE_VERSION-x86_64-pc-windows-msvc.zip"
+          [ "$(stat -c %s sccache.zip)" = "$SCCACHE_ARCHIVE_SIZE" ] || { echo "::error::sccache.zip has the wrong size"; exit 1; }
+          echo "$SCCACHE_ARCHIVE_SHA256  sccache.zip" | sha256sum -c -
+          unzip -q sccache.zip
+          d="$RUNNER_TEMP/sccache-$SCCACHE_VERSION-x86_64-pc-windows-msvc"
+          [ -f "$d/sccache.exe" ] || { echo "::error::no sccache.exe in the archive"; exit 1; }
+          echo "$d" >> "$GITHUB_PATH"
+          {
+            echo "SCCACHE_DIR=$GITHUB_WORKSPACE/.ci-cache/sccache"
+            echo "SCCACHE_CACHE_SIZE=1G"
+            echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore sccache's cache
+        if: steps.sccache.outcome == 'success'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}/.ci-cache/sccache
+          key: sccache-host-${{ runner.os }}-${{ github.sha }}
+          restore-keys: sccache-host-${{ runner.os }}-
+
+      # The runtime library des_host links: PS3RECOMP_GAME_SPLIT=ON (docs/57), the static Visual C++ runtime
+      # (/MT), because a /MT exe cannot link C++ objects built /MD, and FFmpeg opened at run time for the movies
+      # (its headers only: nothing links the DLLs). PS3RECOMP_RSX_HAL adds the portable renderer (docs/120), with
+      # its spv target and Vulkan backend on by default: the new path on D3D12 is the default renderer, Settings >
+      # Display > Renderer offers Vulkan beside it, and RSX_BACKEND=legacy is the renderer before it (docs/120, "The
+      # switch"). Without this option the host would have the legacy renderer only. The Vulkan backend opens the
+      # system's loader at run time.
+      #
+      # The portable renderer's FetchContent clones Vulkan-Headers, SPIRV-Headers, SPIRV-Tools and glslang by
+      # commit (ps3recomp's cmake/gpu_deps.cmake), so not shallow: most of this configure's 3.5 minutes. They are
+      # cached on that file, as in ps3recomp's own CI: a hit hands them to the configure through FetchContent's
+      # FETCHCONTENT_SOURCE_DIR_*, a miss clones and the step after keeps them (no .git: their builds take their
+      # versions from their own files).
+      - name: Cache the GPU layer's sources
+        id: gpu-src
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}/.ci-cache/gpu-src
+          key: gpu-src-${{ runner.os }}-${{ hashFiles('ps3recomp/cmake/gpu_deps.cmake') }}-v1
+
+      - name: Configure the runtime library
+        id: rt_cfg
+        run: |
+          $src = @()
+          if ('${{ steps.gpu-src.outputs.cache-hit }}' -eq 'true') {
+            foreach ($n in 'vulkan_headers', 'spirv_headers', 'spirv_tools', 'glslang') {
+              $d = "$env:GITHUB_WORKSPACE/.ci-cache/gpu-src/$n" -replace '\\', '/'
+              if (-not (Test-Path "$d/CMakeLists.txt")) { Write-Output "::error::the cached $n has no CMakeLists.txt"; exit 1 }
+              $src += "-DFETCHCONTENT_SOURCE_DIR_$($n.ToUpper())=$d"
+            }
+          }
+          cmake -S ps3recomp -B ps3recomp/build_split -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
+            -DCMAKE_BUILD_TYPE=Release -DPS3RECOMP_GAME_SPLIT=ON -DPS3RECOMP_STATIC_CRT=ON -DPS3RECOMP_RSX_HAL=ON -DPS3RECOMP_NO_DECRYPT=ON `
+            -DPS3RECOMP_FFMPEG_RUNTIME=ON "-DPS3RECOMP_FFMPEG_INCLUDE_DIR=${{ runner.temp }}/ffmpeg/include" @src
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Never in the way: a copy that fails is removed, so no half copy is saved, and the job goes on.
+      - name: Keep the GPU layer's sources for the cache
+        if: steps.gpu-src.outputs.cache-hit != 'true' && steps.rt_cfg.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          trap 'rm -rf .ci-cache/gpu-src' ERR
+          for n in vulkan_headers spirv_headers spirv_tools glslang; do
+            mkdir -p ".ci-cache/gpu-src/$n"
+            tar -C "ps3recomp/build_split/_deps/$n-src" --exclude=.git -cf - . | tar -C ".ci-cache/gpu-src/$n" -xf -
+          done
+          du -sh .ci-cache/gpu-src/*
+
+      - name: Build the runtime library
+        run: cmake --build ps3recomp/build_split --target ps3recomp_runtime
+
+      # des_host takes one file from the lift folder (RECOMP_DIR), and it is ps3recomp's own: a table of
+      # the HLE functions it implements, made from its sources alone (tools/gen_hle_nids.py --all, as
+      # setup's "nids" step makes it). It goes to the runner's temp folder, never into the repository.
+      - name: The HLE NID table, from ps3recomp alone
+        shell: python
+        run: |
+          import os, subprocess, sys
+          lift = os.path.join(os.environ["RUNNER_TEMP"], "host_lift").replace("\\", "/")
+          os.makedirs(lift, exist_ok=True)
+          subprocess.run([sys.executable, "ps3recomp/tools/gen_hle_nids.py", "--all",
+                          "--out", lift + "/hle_nid_table.cpp"], check=True)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"HOST_LIFT={lift}\n")
+
+      # The wrapper UI's FreeType, RmlUi and stb are cloned by commit (port/ui/CMakeLists.txt), so not shallow:
+      # most of this configure's minute. A copy without .git is cached on that file and on rmlui_fixes.cmake, as in
+      # ci.yml, and handed to the configure (tools/ci/fetch_src.py); a miss clones and the step after the configure
+      # keeps the copy.
+      - name: Cache the wrapper UI's sources
+        id: ui-src
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}/.ci-cache/ui-src
+          key: ui-src-${{ runner.os }}-${{ hashFiles('port/ui/CMakeLists.txt', 'port/ui/cmake/rmlui_fixes.cmake') }}-v1
+
+      # The port with only des_host in it (DES_HOST_ONLY: no des_boot or des_game build, no SPU workload
+      # table), the hybrid CRT for every target (des_ui, FreeType and RmlUi too), exactly the pinned
+      # ps3recomp, and no developer code. No build type, as in README.md and ci.yml.
+      - name: Configure des_host
+        id: host_cfg
+        run: |
+          $src = @(python tools/ci/fetch_src.py args .ci-cache/ui-src freetype rmlui stb)
+          cmake -S port -B build/host -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
+            -DCMAKE_BUILD_TYPE= -DCMAKE_CXX_FLAGS_DEBUG= -DCMAKE_C_FLAGS_DEBUG= "-DRECOMP_DIR=${{ env.HOST_LIFT }}" `
+            -DDES_SPLIT=ON -DDES_HOST_ONLY=ON -DDES_HOST_STATIC_CRT=ON -DDES_REQUIRE_PIN=ON -DDES_DEV=OFF @src
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Keep the wrapper UI's sources for the cache
+        if: steps.ui-src.outputs.cache-hit != 'true' && steps.host_cfg.outcome == 'success'
+        run: python tools/ci/fetch_src.py keep .ci-cache/ui-src build/host freetype rmlui stb
+
+      - name: Build des_host
+        run: cmake --build build/host --target des_host
+
+      # setup_folder.cpp on its own (port/ui/tests/setup_folder_check.cpp): where setup builds, the usual folder or
+      # the one the player chose on setup's screens (docs/88 section 3), in made-up folders. Linux runs it below.
+      - name: The build folder's choice
+        shell: bash
+        run: |
+          cmake --build build/host --target setup_folder_check
+          build/host/ui/setup_folder_check.exe
+
+      # setup_rpcs3.cpp on its own (port/ui/tests/setup_rpcs3_check.cpp): the player's RPCS3 in a folder the player
+      # picks, its game list and a portable install, in made-up folders. Linux and a Mac (mac-native.yml) run it too.
+      - name: RPCS3 in a picked folder
+        shell: bash
+        run: |
+          cmake --build build/host --target setup_rpcs3_check
+          build/host/ui/setup_rpcs3_check.exe
+
+      # Settings' rows on their own (port/ui/tests/settings_catalog_check.cpp): every row's setting exists, its choices
+      # and numbers are sound, its help is written as the settings window expects. Linux runs it below.
+      - name: Settings' rows
+        shell: bash
+        run: |
+          cmake --build build/host --target settings_catalog_check
+          build/host/ui/settings_catalog_check.exe
+
+      # The menus' looks on their own (port/ui/tests/ui_style_check.cpp): each look's sheet, in RmlUi without a window.
+      # Linux runs it below.
+      - name: The menus' looks
+        shell: bash
+        run: |
+          cmake --build build/host --target ui_style_check
+          build/host/ui/ui_style_check.exe
+
+      # mods.cpp on its own (port/ui/tests/mods_check.cpp): mod folders found and sorted into look and gameplay mods,
+      # in made-up folders (docs/143). Linux runs it below.
+      - name: Mods
+        shell: bash
+        run: |
+          cmake --build build/host --target mods_check
+          build/host/ui/mods_check.exe
+
+      # mods_split.cpp on its own (port/ui/tests/mods_split_check.cpp): mod textures bigger than the disc's split into
+      # stand-ins and the renderer's store, in made-up files (docs/184 stage 3a). Linux runs it below.
+      - name: Mod textures
+        shell: bash
+        run: |
+          cmake --build build/host --target mods_split_check
+          build/host/ui/mods_split_check.exe
+
+      # mods_merge.cpp on its own (port/ui/tests/mods_merge_check.cpp): made-up param files merged from made-up mods,
+      # value by value (docs/143 section 4d). Linux runs it below.
+      - name: Mods' param files merged
+        shell: bash
+        run: |
+          cmake --build build/host --target mods_merge_check
+          build/host/ui/mods_merge_check.exe
+
+      # mods_sound.cpp on its own (port/ui/tests/mods_sound_check.cpp): a mod's music in an open format, written into a
+      # made-up bank as a stand-in (docs/184 stage 4a). Linux runs it below.
+      - name: Mod music
+        shell: bash
+        run: |
+          cmake --build build/host --target mods_sound_check
+          build/host/ui/mods_sound_check.exe
+
+      # Native plugins (docs/143 section 8): the loader (des_plugins.cpp) with Dobby, the Allow step and the sample
+      # plugin as a .dll, on made-up game functions in a library of their own: what is allowed (a plugin and the
+      # libraries in its folder), loaded, hooked and taken out again. Linux runs it below.
+      - name: Native plugins
+        shell: bash
+        run: cmake --build build/host --target plugin_load_check_run
+
+      # The menus' keys on their own (port/ui/tests/input_map_check.cpp): a pad's buttons as keys with the menu
+      # chord's rule, each key's command in the F1 menu, what is held, the prompts' buttons. Linux runs it below.
+      - name: The menus' keys
+        shell: bash
+        run: |
+          cmake --build build/host --target input_map_check
+          build/host/ui/input_map_check.exe
+
+      # The Discord status's connection on its own (port/ui/tests/discord_check.cpp): frames, JSON, and an exchange
+      # with a stand-in for Discord on a pipe of the test's own (docs/137). Linux runs it below on a Unix socket.
+      - name: The Discord status's connection
+        shell: bash
+        run: |
+          cmake --build build/host --target discord_check
+          build/host/ui/discord_check.exe
+
+      # Internet addresses out of a report (port/ui/tests/report_addresses_check.cpp): which numbers are hidden.
+      - name: Addresses out of a report
+        shell: bash
+        run: |
+          cmake --build build/host --target report_addresses_check
+          build/host/ui/report_addresses_check.exe
+
+      # The runs the logs keep (port/ui/tests/log_runs_check.cpp): des.log and coop.log, and the four before each.
+      - name: The runs the logs keep
+        shell: bash
+        run: |
+          cmake --build build/host --target log_runs_check
+          build/host/ui/log_runs_check.exe
+
+      # The menus' shaders kept compiled between starts (port/ui/tests/shader_cache_check.cpp): a stored one is used
+      # only for exactly its input, and only whole. Linux runs it below.
+      - name: The menus' shader cache
+        shell: bash
+        run: |
+          cmake --build build/host --target shader_cache_check
+          build/host/ui/shader_cache_check.exe
+
+      # The F1 menu's rules on their own (port/ui/tests/menu_logic_check.cpp): what closing it does while settings
+      # wait for a restart. Linux runs it below.
+      - name: The F1 menu's rules
+        shell: bash
+        run: |
+          cmake --build build/host --target menu_logic_check
+          build/host/ui/menu_logic_check.exe
+
+      # The button icons' pages on their own (port/ui/tests/button_icons_check.cpp): made-up font and menu files read,
+      # decoded and drawn for each device, PlayStation's moved buttons too (docs/138). No game data.
+      - name: The button icons' pages
+        shell: bash
+        run: |
+          cmake --build build/host --target button_icons_check
+          build/host/ui/button_icons_check.exe
+
+      # des_pantheon.cpp's checks on Pantheon records on their own (port/tests/pantheon_check.cpp): made-up records and
+      # param tables. Our own record goes up whatever the table says; another player's is refused unless it passes.
+      # Linux runs it below.
+      - name: Pantheon records
+        shell: bash
+        run: |
+          cmake --build build/host --target pantheon_check
+          build/host/pantheon_check.exe
+
+      # Both routes: the runtime has the Vulkan backend, and des_host links the route switch, the core on D3D12
+      # and on Vulkan, and the Vulkan start's fallback (the port finds PS3RECOMP_RSX_HAL itself, DES_RSX_HAL=AUTO).
+      - name: Both routes in des_host
+        shell: bash
+        run: |
+          grep -q "^PS3RECOMP_RSX_HAL_VULKAN:BOOL=ON" ps3recomp/build_split/CMakeCache.txt \
+            || { echo "::error::the runtime has no Vulkan backend"; exit 1; }
+          for s in rsx_out_backend_init rsxc_route_d3d12 rsxc_route_vk rsxc_vk_start_failed; do
+            grep -qE "[ _]$s( |$)" build/host/des_host.map || { echo "::error::des_host has no $s"; exit 1; }
+          done
+
+      # The player's program has no decryptor and no keys: it opens the decrypted copies setup made.
+      - name: No decryptor in des_host
+        shell: bash
+        run: |
+          grep -q "^PS3RECOMP_NO_DECRYPT:BOOL=ON" ps3recomp/build_split/CMakeCache.txt \
+            || { echo "::error::the runtime was built with its decryptor"; exit 1; }
+          if grep -qE "[ _]edat_decrypt_file( |$)" build/host/des_host.map; then
+            echo "::error::des_host has edat_decrypt_file"; exit 1
+          fi
+          python tools/release/package.py check-keys --rev HEAD --ps3recomp ps3recomp --file build/host/des_host.exe
+
+      - name: Import check, self-test
+        run: python tools/ci/check_host_imports.py --self-test
+
+      - name: No Visual C++ runtime DLL among the imports
+        run: python tools/ci/check_host_imports.py --require-ucrt build/host/des_host.exe
+
+      - name: Not a developer build
+        run: python tools/ci/check_release_no_dev.py build/host/des_host.exe
+
+      # port/des_cpu_check.cpp: a processor without SSE4.1 gets a message, before anything else in the program runs.
+      - name: The check for an old processor
+        shell: bash
+        run: |
+          rc=0
+          DES_TEST_OLD_CPU=1 PS3_NO_USER_INPUT=1 build/host/des_host.exe --program-check 2> old_cpu.txt || rc=$?
+          cat old_cpu.txt
+          [ "$rc" = 1 ] && grep -q "too old" old_cpu.txt
+          PS3_NO_USER_INPUT=1 build/host/des_host.exe --program-check
+
+      # The map symbolizes crash addresses in the exe (des_game.map is the DLL's, made on the player's PC).
+      # FFmpeg's DLLs go beside the exe, under the names the runtime opens (the majors its headers name), and
+      # their licence in licenses/ffmpeg (package.py takes both into the player's zip).
+      - name: Stage the artifact
+        shell: bash
+        run: |
+          mkdir -p dist/host/licenses
+          cp build/host/des_host.exe build/host/des_host.map dist/host/
+          ff="$RUNNER_TEMP/ffmpeg"
+          for lib in avcodec avformat swresample avutil; do
+            maj=$(cat "$ff/include/lib$lib/"version*.h | tr -d '\r' \
+              | sed -n "s/^#define LIB${lib^^}_VERSION_MAJOR *\([0-9]*\)$/\1/p")
+            [ -n "$maj" ] || { echo "::error::no major version for lib$lib"; exit 1; }
+            cp "$ff/bin/$lib-$maj.dll" dist/host/
+          done
+          [ -d "$ff/share/licenses/ffmpeg" ] || { echo "::error::no licence files for ffmpeg"; exit 1; }
+          cp -r "$ff/share/licenses/ffmpeg" dist/host/licenses/
+          # libusb-1.0.dll, which SDL3 opens for the Switch 2 controllers over USB (ps3recomp's cmake/libusb_dep.cmake
+          # builds it into the runtime's build folder), and its licence, LGPL 2.1. The pin there must be this
+          # workflow's LIBUSB_VERSION and LIBUSB_SHA256 (the archive on the source-libusb-<version> release).
+          usb=ps3recomp/build_split/libusb-win64
+          [ -f "$usb/libusb-1.0.dll" ] && [ -f "$usb/COPYING" ] || { echo "::error::no libusb-1.0.dll or its COPYING in $usb"; exit 1; }
+          grep -q "^set(PS3RECOMP_LIBUSB_VERSION $LIBUSB_VERSION)" ps3recomp/cmake/libusb_dep.cmake \
+            && grep -q "URL_HASH SHA256=$LIBUSB_SHA256" ps3recomp/cmake/libusb_dep.cmake \
+            || { echo "::error::ps3recomp's cmake/libusb_dep.cmake does not pin libusb $LIBUSB_VERSION ($LIBUSB_SHA256)"; exit 1; }
+          cp "$usb/libusb-1.0.dll" dist/host/
+          mkdir -p dist/host/licenses/libusb
+          cp "$usb/COPYING" dist/host/licenses/libusb/
+          {
+            echo "libusb $LIBUSB_VERSION, unchanged: libusb-1.0.dll, LGPL 2.1 or later."
+            echo "Source: libusb-$LIBUSB_VERSION.tar.bz2 at https://github.com/JonathanDC64/Soulbrandt/releases/tag/source-libusb-$LIBUSB_VERSION,"
+            echo "the same archive as https://github.com/libusb/libusb/releases/download/v$LIBUSB_VERSION/libusb-$LIBUSB_VERSION.tar.bz2 (SHA-256 $LIBUSB_SHA256)."
+            echo "Built from it by ps3recomp's cmake/libusb_dep.cmake. You may replace this DLL with your own build of libusb 1.0."
+          } > dist/host/licenses/libusb/README.txt
+          # mbedTLS is compiled into the runtime (TLS to the online server), under Apache-2.0: its licence goes along.
+          [ -f ps3recomp/third_party/mbedtls/LICENSE ] || { echo "::error::no licence file for mbedTLS"; exit 1; }
+          mkdir -p dist/host/licenses/mbedtls
+          cp ps3recomp/third_party/mbedtls/LICENSE dist/host/licenses/mbedtls/
+          # SMAA (RSX_AA=2) is compiled into the runtime too, under MIT: its licence goes along.
+          [ -f ps3recomp/third_party/smaa/LICENSE.txt ] || { echo "::error::no licence file for SMAA"; exit 1; }
+          mkdir -p dist/host/licenses/smaa
+          cp ps3recomp/third_party/smaa/LICENSE.txt dist/host/licenses/smaa/
+          # Dobby (native plugins' hooks, port/plugin/dobby.cmake) is compiled into the host, under Apache-2.0, with
+          # TinySTL (BSD-2-Clause) in it: the licence and the notices go along.
+          dobby=build/host/_deps/dobby-src
+          [ -f "$dobby/LICENSE" ] || { echo "::error::no licence file for Dobby in $dobby"; exit 1; }
+          mkdir -p dist/host/licenses/dobby
+          cp "$dobby/LICENSE" dist/host/licenses/dobby/
+          cp port/plugin/DOBBY_NOTICES.txt dist/host/licenses/dobby/
+          # The portable renderer's libraries are compiled into the runtime too: glslang, SPIRV-Tools and
+          # SPIRV-Headers (fetched at their pins, ps3recomp's cmake/gpu_deps.cmake), volk (vendored) and the Vulkan
+          # headers; and SDL3 (the pads; ps3recomp's cmake/sdl3_dep.cmake). Each licence goes along, from where the build took the sources: the cached copies when the
+          # configure was handed them (FETCHCONTENT_SOURCE_DIR_* in its cache), else FetchContent's own clones.
+          src_of() {
+            local v
+            v=$(sed -n "s/^FETCHCONTENT_SOURCE_DIR_$1:[A-Z]*=//p" ps3recomp/build_split/CMakeCache.txt)
+            echo "${v:-ps3recomp/build_split/_deps/$2-src}"
+          }
+          for d in glslang:$(src_of GLSLANG glslang) spirv-tools:$(src_of SPIRV_TOOLS spirv_tools) \
+                   spirv-headers:$(src_of SPIRV_HEADERS spirv_headers) \
+                   vulkan-headers:$(src_of VULKAN_HEADERS vulkan_headers) volk:ps3recomp/third_party/volk \
+                   sdl3:$(src_of SDL3 sdl3); do
+            n=${d%%:*}; src=${d#*:}; f=
+            for c in LICENSE.txt LICENSE.md LICENSE; do [ -f "$src/$c" ] && { f=$src/$c; break; }; done
+            [ -n "$f" ] || { echo "::error::no licence file for $n in $src"; exit 1; }
+            mkdir -p "dist/host/licenses/$n"
+            cp "$f" "dist/host/licenses/$n/"
+            if [ -d "$src/LICENSES" ]; then cp -r "$src/LICENSES" "dist/host/licenses/$n/"; fi
+          done
+          ls -laR dist/host
+          find dist/host -type f -exec sha256sum {} +
+
+      # FFmpeg's four DLLs: avcodec, avformat and avutil (av*), and swresample.
+      - name: No Visual C++ runtime DLL among FFmpeg's and libusb's imports
+        shell: bash
+        run: python tools/ci/check_host_imports.py dist/host/av*.dll dist/host/swresample-*.dll dist/host/libusb-1.0.dll
+
+      # The check treats every .exe and .map as holding the compiled game. These two are built from no lift,
+      # so a list of their own lets them through (.github/host-files-allow.txt, docs/85 3.3); anything else
+      # in the folder still fails. --allow replaces the default list, so both are named.
+      - name: No game-derived files in the artifact
+        run: >
+          python .github/scripts/check_game_files.py --dir dist/host
+          --allow .github/game-files-allow.txt --allow .github/host-files-allow.txt
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: des_host-${{ github.sha }}
+          path: dist/host/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: sccache's counts
+        if: ${{ !cancelled() && steps.sccache.outcome == 'success' }}
+        shell: bash
+        run: |
+          sccache --show-stats
+          sccache --stop-server || true
+
+      - name: Save sccache's cache
+        if: ${{ !cancelled() && steps.sccache.outcome == 'success' && github.event_name == 'push' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}/.ci-cache/sccache
+          key: sccache-host-${{ runner.os }}-${{ github.sha }}
+
+  # The Linux host (docs/87), built on ubuntu-22.04, the oldest glibc the Linux build supports, so it runs on 2.35
+  # and later. After it, setup's engine tests on the same system (ci.yml runs them on Windows). As players will get
+  # it:
+  #   - the C++ library linked in: LLVM's libc++ (ubuntu-22.04's libstdc++ 12 has no <format>), with GCC's runtime
+  #     static too (-static-libgcc);
+  #   - SDL3 built from its pinned source into the runtime (ps3recomp's cmake/sdl3_dep.cmake), static: it opens X11,
+  #     Wayland, PulseAudio, PipeWire, ALSA and the rest at run time, as distros build it;
+  #   - vkd3d built from its pinned source and shipped beside it, found through RUNPATH $ORIGIN; it opens the Vulkan
+  #     loader at run time the same way.
+  # The compiler is LLVM's own 22.1.8 Linux build, the one setup uses for the game part (docs/86; llvm-archive.yml
+  # checks its attestation and signature, this job its size and SHA-256). For the movies and mods' sound files,
+  # FFmpeg's libavcodec, libavformat, libswresample and libavutil go beside it too, built from FFmpeg's release with
+  # only the MPEG-2 video decoder and the open formats' decoders and readers (LGPL); the runtime opens them when a
+  # movie starts or a mod's sound file plays (PS3RECOMP_FFMPEG_RUNTIME).
+  host-linux:
+    name: des_host (Linux, clang 22.1.8, libc++, SDL3 in it, vkd3d beside it)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      LLVM_ARCHIVE: LLVM-22.1.8-Linux-X64.tar.xz
+      LLVM_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-Linux-X64.tar.xz
+      LLVM_SIZE: '1938859476'
+      LLVM_SHA256: df0e1ecf16caf3489a272a5eea4eec9b0d82878f6477fa309504f918a0006384
+      # LLVM_DIR, DEPS_DIR and FFMPEG_DIR are cached inside the workspace: actions/cache refuses a path with '..' in it, and saved nothing while these were beside it.
+      LLVM_DIR: ${{ github.workspace }}/.ci-cache/llvm
+      VKD3D_VERSION: "2.1"
+      VKD3D_SHA256: 7510146aff2adfb4ae07ab890701a607e5ff7c66e57100cfc9f630ec92eeda6a
+      # vkd3d 2.1 needs Vulkan headers 1.3.228 or newer; ubuntu-22.04 has 1.3.204. Khronos' v1.3.275 (Ubuntu
+      # 24.04's), by its commit.
+      VULKAN_HEADERS_VERSION: 1.3.275
+      VULKAN_HEADERS_COMMIT: 217e93c664ec6704ec2d8c36fa116c1a4a1e2d40
+      DEPS_DIR: ${{ github.workspace }}/.ci-cache/deps
+      FFMPEG_DIR: ${{ github.workspace }}/.ci-cache/ffmpeg
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0   # the version counts the commits since the last v tag (port/cmake/DesVersion.cmake)
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Read the ps3recomp pin
+        id: pin
+        run: python .github/scripts/read_pin.py >> "$GITHUB_OUTPUT"
+
+      - name: Check out the pinned ps3recomp
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ steps.pin.outputs.repo }}
+          ref: ${{ steps.pin.outputs.commit }}
+          path: ps3recomp
+          persist-credentials: false
+
+      # Build tools and the headers SDL3 (built in the runtime's configure) opens its back ends with; patchelf for the
+      # libraries' RUNPATH; nasm for FFmpeg's x86 code.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config patchelf nasm flex bison libjson-perl spirv-headers \
+            libvulkan-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxss-dev libxinerama-dev libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev \
+            libegl-dev libgl-dev libgles-dev libdrm-dev libgbm-dev libpulse-dev libasound2-dev \
+            libpipewire-0.3-dev libdbus-1-dev libudev-dev libibus-1.0-dev
+
+      # Restored and saved as separate steps, so a later failure still keeps what was built.
+      - name: Restore vkd3d
+        id: deps-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.DEPS_DIR }}
+          key: host-linux-deps-vkd3d-${{ env.VKD3D_VERSION }}-vulkan-${{ env.VULKAN_HEADERS_VERSION }}-ubuntu-22.04-v4
+
+      - name: Check out the Vulkan headers
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: ${{ env.VULKAN_HEADERS_COMMIT }}
+          path: vulkan-headers
+          persist-credentials: false
+
+      # The Vulkan headers go into the same folder, so vkd3d, the runtime and des_host all build against them.
+      - name: Build vkd3d
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          grep -q "VK_HEADER_VERSION ${VULKAN_HEADERS_VERSION##*.}$" vulkan-headers/include/vulkan/vulkan_core.h \
+            || { echo "::error::the Vulkan headers are not $VULKAN_HEADERS_VERSION"; exit 1; }
+          mkdir -p "$DEPS_DIR/include"
+          cp -r vulkan-headers/include/vulkan vulkan-headers/include/vk_video "$DEPS_DIR/include/"
+          rm -rf vulkan-headers
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors -O "https://dl.winehq.org/vkd3d/source/vkd3d-$VKD3D_VERSION.tar.xz"
+          echo "$VKD3D_SHA256  vkd3d-$VKD3D_VERSION.tar.xz" | sha256sum -c -
+          tar xf "vkd3d-$VKD3D_VERSION.tar.xz"
+          cd "vkd3d-$VKD3D_VERSION"
+          ./configure -q --prefix="$DEPS_DIR" --disable-doxygen-doc CPPFLAGS="-I$DEPS_DIR/include"
+          make -s -j"$(nproc)"
+          make -s install
+          # vkd3d is LGPL 2.1 or later: its licence and notices go with its libraries.
+          mkdir -p "$DEPS_DIR/share/licenses/vkd3d"
+          cp LICENSE COPYING AUTHORS "$DEPS_DIR/share/licenses/vkd3d/"
+          {
+            echo "vkd3d $VKD3D_VERSION, unchanged, LGPL 2.1 or later."
+            echo "Source: vkd3d-$VKD3D_VERSION.tar.xz at https://github.com/JonathanDC64/Soulbrandt/releases/tag/third-party-sources,"
+            echo "the same archive as https://dl.winehq.org/vkd3d/source/vkd3d-$VKD3D_VERSION.tar.xz (SHA-256 $VKD3D_SHA256)."
+          } > "$DEPS_DIR/share/licenses/vkd3d/README.txt"
+
+      - name: Save vkd3d
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.DEPS_DIR }}
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+
+      - name: Restore FFmpeg
+        id: ffmpeg-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.FFMPEG_DIR }}
+          key: host-linux-ffmpeg-${{ env.FFMPEG_SHA256 }}-ubuntu-22.04-v3
+
+      # Only what the movies and mods' sound files use: libavcodec with the MPEG-2 video decoder and its parser and the
+      # open formats' decoders, libavformat with only their readers (files only), libswresample and libavutil. LGPL 2.1
+      # or later (configure must say so: no --enable-gpl, --enable-version3 or --enable-nonfree), and nothing from
+      # the system (--disable-autodetect). Its licence, and a note with the source and the configure options, go
+      # with the libraries.
+      - name: Build FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors -o ffmpeg.tar.xz \
+            "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz"
+          [ "$(stat -c %s ffmpeg.tar.xz)" = "$FFMPEG_SIZE" ] || { echo "::error::ffmpeg.tar.xz has the wrong size"; exit 1; }
+          echo "$FFMPEG_SHA256  ffmpeg.tar.xz" | sha256sum -c -
+          tar xf ffmpeg.tar.xz
+          cd "ffmpeg-$FFMPEG_VERSION"
+          opts=(--enable-shared --disable-static --disable-programs --disable-doc --disable-autodetect
+                --disable-network --disable-everything --disable-avdevice --disable-avfilter --disable-swscale
+                --enable-decoder=mpeg2video,vp8,vp9,opus,vorbis,flac,pcm_s16le,pcm_s24le,pcm_f32le
+                --enable-parser=mpegvideo,vp8,vp9,opus,vorbis,flac
+                --enable-demuxer=matroska,ogg,flac,wav --enable-protocol=file)
+          ./configure --prefix="$FFMPEG_DIR" "${opts[@]}" | tee configure.txt
+          grep -qx 'License: LGPL version 2.1 or later' configure.txt \
+            || { echo "::error::FFmpeg is not configured as LGPL 2.1 or later"; exit 1; }
+          make -s -j"$(nproc)"
+          make -s install
+          mkdir -p "$FFMPEG_DIR/share/licenses/ffmpeg"
+          cp COPYING.LGPLv2.1 LICENSE.md CREDITS "$FFMPEG_DIR/share/licenses/ffmpeg/"
+          {
+            echo "FFmpeg $FFMPEG_VERSION, unchanged: libavcodec, libavformat, libswresample and libavutil, LGPL 2.1 or later."
+            echo "Source: ffmpeg-$FFMPEG_VERSION.tar.xz at https://github.com/JonathanDC64/Soulbrandt/releases/tag/third-party-sources,"
+            echo "the same archive as https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz (SHA-256 $FFMPEG_SHA256)."
+            echo "Configured with: ./configure ${opts[*]}"
+            echo "You may replace these libraries with your own build of the same major versions."
+          } > "$FFMPEG_DIR/share/licenses/ffmpeg/README.txt"
+
+      - name: Save FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.FFMPEG_DIR }}
+          key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
+
+      - name: Restore LLVM
+        id: llvm-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.LLVM_DIR }}
+          key: host-linux-llvm-${{ env.LLVM_SHA256 }}-v1
+
+      # Only what the build runs: clang, lld, clang's headers, and libc++ with its headers. tar reports a pattern
+      # with no match at the end; the check after it says what is missing.
+      - name: LLVM 22.1.8
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors -o llvm.tar.xz "$LLVM_URL"
+          [ "$(stat -c %s llvm.tar.xz)" = "$LLVM_SIZE" ] || { echo "::error::llvm.tar.xz has the wrong size"; exit 1; }
+          echo "$LLVM_SHA256  llvm.tar.xz" | sha256sum -c -
+          mkdir -p "$LLVM_DIR"
+          top="${LLVM_ARCHIVE%.tar.xz}"
+          tar -xJf llvm.tar.xz -C "$LLVM_DIR" --strip-components=1 --wildcards \
+            "$top/bin/clang" "$top/bin/clang++" "$top/bin/clang-22" "$top/bin/lld" "$top/bin/ld.lld" \
+            "$top/lib/clang/*" "$top/include/c++/*" "$top/include/x86_64-unknown-linux-gnu/*" \
+            "$top/lib/x86_64-unknown-linux-gnu/*" || echo "tar: some patterns had no match (exit $?)"
+          rm llvm.tar.xz
+          find "$LLVM_DIR" -maxdepth 3 \( -name 'libc++*' -o -name 'libunwind*' -o -name 'clang*' -o -name '*lld*' \) | sort
+          for f in bin/clang bin/clang++ bin/ld.lld include/c++/v1/format; do
+            [ -e "$LLVM_DIR/$f" ] || { echo "::error::LLVM's archive has no $f"; exit 1; }
+          done
+          ls "$LLVM_DIR"/lib/x86_64-unknown-linux-gnu/libc++.a "$LLVM_DIR"/lib/x86_64-unknown-linux-gnu/libc++abi.a \
+            || { echo "::error::no static libc++ in LLVM's archive"; exit 1; }
+
+      - name: Save LLVM
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.LLVM_DIR }}
+          key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
+
+      - name: Show toolchain
+        run: |
+          "$LLVM_DIR/bin/clang" --version
+          "$LLVM_DIR/bin/ld.lld" --version
+          cmake --version
+          ninja --version
+
+      # des_host takes one file from the lift folder, and it is ps3recomp's own (as in the Windows job).
+      - name: The HLE NID table, from ps3recomp alone
+        run: |
+          lift="$RUNNER_TEMP/host_lift"
+          mkdir -p "$lift"
+          python ps3recomp/tools/gen_hle_nids.py --all --out "$lift/hle_nid_table.cpp"
+          echo "HOST_LIFT=$lift" >> "$GITHUB_ENV"
+
+      # The same compiler, C++ library and link flags for the runtime library, des_host and what CMake fetches
+      # (FreeType, RmlUi). lld finds libc++abi in any order. The deps folder's include comes first, for its
+      # Vulkan headers (vkd3d.h includes vulkan/vulkan.h).
+      - name: Toolchain flags
+        run: |
+          {
+            echo "CC=$LLVM_DIR/bin/clang"
+            echo "CXX=$LLVM_DIR/bin/clang++"
+            echo "CFLAGS=-I$DEPS_DIR/include"
+            echo "CXXFLAGS=-stdlib=libc++ -I$DEPS_DIR/include"
+            echo "LDFLAGS=-fuse-ld=lld -stdlib=libc++ -static-libstdc++ -rtlib=libgcc -unwindlib=libgcc -static-libgcc -Wl,-Bstatic -lc++abi -Wl,-Bdynamic"
+            echo "PKG_CONFIG_PATH=$DEPS_DIR/lib/pkgconfig"
+            echo "CMAKE_PREFIX_PATH=$DEPS_DIR"
+          } >> "$GITHUB_ENV"
+
+      # sccache, as in the Windows job (its comment says why); after the dependencies' builds, so only the
+      # runtime's, des_host's and what CMake fetches go through it. Never on a release tag.
+      - name: sccache
+        id: sccache
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        env:
+          SCCACHE_VERSION: v0.18.0
+          SCCACHE_ARCHIVE_SIZE: '9730540'
+          SCCACHE_ARCHIVE_SHA256: 45f1447fbe231e3037bde351ef70677dd212216c8d62ae7ca409fecc4d6acc89
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors -o sccache.tar.gz \
+            "https://github.com/mozilla/sccache/releases/download/$SCCACHE_VERSION/sccache-$SCCACHE_VERSION-x86_64-unknown-linux-musl.tar.gz"
+          [ "$(stat -c %s sccache.tar.gz)" = "$SCCACHE_ARCHIVE_SIZE" ] || { echo "::error::sccache.tar.gz has the wrong size"; exit 1; }
+          echo "$SCCACHE_ARCHIVE_SHA256  sccache.tar.gz" | sha256sum -c -
+          tar xzf sccache.tar.gz
+          d="$RUNNER_TEMP/sccache-$SCCACHE_VERSION-x86_64-unknown-linux-musl"
+          [ -x "$d/sccache" ] || { echo "::error::no sccache in the archive"; exit 1; }
+          echo "$d" >> "$GITHUB_PATH"
+          {
+            echo "SCCACHE_DIR=$GITHUB_WORKSPACE/.ci-cache/sccache"
+            echo "SCCACHE_CACHE_SIZE=1G"
+            echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore sccache's cache
+        if: steps.sccache.outcome == 'success'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}/.ci-cache/sccache
+          key: sccache-host-${{ runner.os }}-${{ github.sha }}
+          restore-keys: sccache-host-${{ runner.os }}-
+
+      # The runtime library des_host links, with the portable renderer (PS3RECOMP_RSX_HAL, docs/120), as on Windows.
+      # Vulkan is Linux's default there (ps3recomp's rsx_out.c), setup's shader step has its spv target, and the legacy
+      # renderer on vkd3d (PS3RECOMP_RSX_D3D12_VKD3D) is what a Vulkan start that fails falls back to. Issue #351: with
+      # the legacy renderer alone, a Steam Deck compiled each scene's shaders as it loaded, for 16-23 s. The Vulkan
+      # backend opens the system's loader at run time, as vkd3d does.
+      #
+      # The GPU layer's sources are cached as in the Windows job above (its comment says why).
+      - name: Cache the GPU layer's sources
+        id: gpu-src
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}/.ci-cache/gpu-src
+          key: gpu-src-${{ runner.os }}-${{ hashFiles('ps3recomp/cmake/gpu_deps.cmake') }}-v1
+
+      - name: Configure the runtime library
+        id: rt_cfg
+        run: |
+          set -o pipefail
+          src=()
+          if [ "${{ steps.gpu-src.outputs.cache-hit }}" = true ]; then
+            for n in vulkan_headers spirv_headers spirv_tools glslang; do
+              d="$GITHUB_WORKSPACE/.ci-cache/gpu-src/$n"
+              [ -f "$d/CMakeLists.txt" ] || { echo "::error::the cached $n has no CMakeLists.txt"; exit 1; }
+              src+=("-DFETCHCONTENT_SOURCE_DIR_${n^^}=$d")
+            done
+          fi
+          cmake -S ps3recomp -B ps3recomp/build_split -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS3RECOMP_BUILD_TESTS=OFF \
+            -DPS3RECOMP_RSX_D3D12_VKD3D=ON -DPS3RECOMP_RSX_HAL=ON -DPS3RECOMP_GAME_SPLIT=ON -DPS3RECOMP_NO_DECRYPT=ON \
+            -DPS3RECOMP_FFMPEG_RUNTIME=ON "-DPS3RECOMP_FFMPEG_INCLUDE_DIR=$FFMPEG_DIR/include" "${src[@]}" | tee rt_cfg.log
+          grep -q "D3D12: *RSX backend on vkd3d" rt_cfg.log
+          grep -q "Renderer: *the GPU layer's Vulkan backend" rt_cfg.log
+          grep -q "Renderer: *the compile service's spv target" rt_cfg.log
+
+      # Never in the way: a copy that fails is removed, so no half copy is saved, and the job goes on.
+      - name: Keep the GPU layer's sources for the cache
+        if: steps.gpu-src.outputs.cache-hit != 'true' && steps.rt_cfg.outcome == 'success'
+        continue-on-error: true
+        run: |
+          trap 'rm -rf .ci-cache/gpu-src' ERR
+          for n in vulkan_headers spirv_headers spirv_tools glslang; do
+            mkdir -p ".ci-cache/gpu-src/$n"
+            tar -C "ps3recomp/build_split/_deps/$n-src" --exclude=.git -cf - . | tar -C ".ci-cache/gpu-src/$n" -xf -
+          done
+          du -sh .ci-cache/gpu-src/*
+
+      - name: Build the runtime library
+        run: cmake --build ps3recomp/build_split --target ps3recomp_runtime
+
+      # The wrapper UI's sources, cached as in the Windows job above (its comment says why).
+      - name: Cache the wrapper UI's sources
+        id: ui-src
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}/.ci-cache/ui-src
+          key: ui-src-${{ runner.os }}-${{ hashFiles('port/ui/CMakeLists.txt', 'port/ui/cmake/rmlui_fixes.cmake') }}-v1
+
+      # des_host alone (DES_HOST_ONLY), exactly the pinned ps3recomp, no developer code, and RUNPATH $ORIGIN only.
+      # DES_RSX_HAL=AUTO finds the renderer's option in the runtime's build: the port calls through the route switch.
+      - name: Configure des_host
+        id: host_cfg
+        run: |
+          set -o pipefail
+          mapfile -t src < <(python tools/ci/fetch_src.py args .ci-cache/ui-src freetype rmlui stb)
+          cmake -S port -B build/host -G Ninja -DCMAKE_BUILD_TYPE= "-DRECOMP_DIR=$HOST_LIFT" \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON "-DCMAKE_INSTALL_RPATH=\$ORIGIN" -DDES_SPLIT=ON \
+            -DDES_SPLIT_FREESTANDING=ON -DDES_HOST_ONLY=ON -DDES_VKD3D=ON -DDES_REQUIRE_PIN=ON -DDES_DEV=OFF "${src[@]}" \
+            | tee host_cfg.log
+          grep -q "renderer calls through the route switch (DES_RSX_HAL=AUTO): ON" host_cfg.log
+
+      - name: Keep the wrapper UI's sources for the cache
+        if: steps.ui-src.outputs.cache-hit != 'true' && steps.host_cfg.outcome == 'success'
+        run: python tools/ci/fetch_src.py keep .ci-cache/ui-src build/host freetype rmlui stb
+
+      - name: Build des_host
+        run: cmake --build build/host --target des_host
+
+      # setup_folder.cpp on its own, as on Windows above: the same code path, with Linux's folders. And two drives setup
+      # must not build on (issue #673): a FAT one, as a player's USB stick or exFAT drive (no links: setup's Python
+      # cannot be unpacked there), and one mounted with noexec, both mounted as a desktop mounts them for its user.
+      - name: The build folder's choice
+        run: |
+          cmake --build build/host --target setup_folder_check
+          python3 port/ui/tests/make_fat_image.py "$RUNNER_TEMP/fat.img" 64
+          mkdir -p "$RUNNER_TEMP/fat" "$RUNNER_TEMP/noexec"
+          sudo mount -o loop,uid=$(id -u),gid=$(id -g) "$RUNNER_TEMP/fat.img" "$RUNNER_TEMP/fat"
+          sudo mount -t tmpfs -o noexec,size=16m,uid=$(id -u),gid=$(id -g) tmpfs "$RUNNER_TEMP/noexec"
+          SETUP_CHECK_FAT_FOLDER="$RUNNER_TEMP/fat" SETUP_CHECK_NOEXEC_FOLDER="$RUNNER_TEMP/noexec" \
+            build/host/ui/setup_folder_check > "$RUNNER_TEMP/folder_check.txt" || { cat "$RUNNER_TEMP/folder_check.txt"; exit 1; }
+          cat "$RUNNER_TEMP/folder_check.txt"
+          grep -qx "ok    SETUP_CHECK_FAT_FOLDER" "$RUNNER_TEMP/folder_check.txt"
+          grep -qx "ok    SETUP_CHECK_NOEXEC_FOLDER" "$RUNNER_TEMP/folder_check.txt"
+          sudo umount "$RUNNER_TEMP/fat" "$RUNNER_TEMP/noexec"
+
+      # setup_rpcs3.cpp on its own, as on Windows above: rpcs3 in a folder, its settings in ~/.config/rpcs3.
+      - name: RPCS3 in a picked folder
+        run: |
+          cmake --build build/host --target setup_rpcs3_check
+          build/host/ui/setup_rpcs3_check
+
+      # Settings' rows, as on Windows above: Linux's choices (Display mode has no exclusive fullscreen).
+      - name: Settings' rows
+        run: |
+          cmake --build build/host --target settings_catalog_check
+          build/host/ui/settings_catalog_check
+
+      # The menus' looks, as on Windows above.
+      - name: The menus' looks
+        run: |
+          cmake --build build/host --target ui_style_check
+          build/host/ui/ui_style_check
+
+      # Mods, as on Windows above: names as they are (a case-sensitive file system).
+      - name: Mods
+        run: |
+          cmake --build build/host --target mods_check
+          build/host/ui/mods_check
+
+      # Mod textures, as on Windows above.
+      - name: Mod textures
+        run: |
+          cmake --build build/host --target mods_split_check
+          build/host/ui/mods_split_check
+
+      # Mods' param files merged, as on Windows above.
+      - name: Mods' param files merged
+        run: |
+          cmake --build build/host --target mods_merge_check
+          build/host/ui/mods_merge_check
+
+      # Mod music, as on Windows above.
+      - name: Mod music
+        run: |
+          cmake --build build/host --target mods_sound_check
+          build/host/ui/mods_sound_check
+
+      # Native plugins (docs/143 section 8), as on Windows above: the loader (des_plugins.cpp) with Dobby, the Allow step
+      # and the sample plugin as a .so, on made-up game functions in a library of their own. A plugin that isn't allowed
+      # isn't loaded, one that is gets its hook called, and a file the loader can't use is passed over with its reason.
+      - name: Native plugins
+        run: cmake --build build/host --target plugin_load_check_run
+
+      # The menus' keys, as on Windows above.
+      - name: The menus' keys
+        run: |
+          cmake --build build/host --target input_map_check
+          build/host/ui/input_map_check
+
+      # The Discord status's connection, as on Windows above: on a Unix socket.
+      - name: The Discord status's connection
+        run: |
+          cmake --build build/host --target discord_check
+          build/host/ui/discord_check
+
+      # Internet addresses out of a report, as on Windows above.
+      - name: Addresses out of a report
+        run: |
+          cmake --build build/host --target report_addresses_check
+          build/host/ui/report_addresses_check
+
+      # The runs the logs keep, as on Windows above.
+      - name: The runs the logs keep
+        run: |
+          cmake --build build/host --target log_runs_check
+          build/host/ui/log_runs_check
+
+      # The menus' shader cache, as on Windows above. It knows the build by des_host's build id, which lld writes only
+      # when asked (port/CMakeLists.txt): without one a copy of des_host would count as another build.
+      - name: The menus' shader cache
+        run: |
+          cmake --build build/host --target shader_cache_check
+          build/host/ui/shader_cache_check
+          readelf -n build/host/des_host | grep -q "Build ID" || { echo "::error::des_host has no build id"; exit 1; }
+
+      # The F1 menu's rules, as on Windows above.
+      - name: The F1 menu's rules
+        run: |
+          cmake --build build/host --target menu_logic_check
+          build/host/ui/menu_logic_check
+
+      # The button icons' pages, as on Windows above.
+      - name: The button icons' pages
+        run: |
+          cmake --build build/host --target button_icons_check
+          build/host/ui/button_icons_check
+
+      # Pantheon records, as on Windows above.
+      - name: Pantheon records
+        run: |
+          cmake --build build/host --target pantheon_check
+          build/host/pantheon_check
+
+      # The player's program has no decryptor and no keys: it opens the decrypted copies setup made.
+      - name: No decryptor in des_host
+        run: |
+          grep -q "^PS3RECOMP_NO_DECRYPT:BOOL=ON" ps3recomp/build_split/CMakeCache.txt \
+            || { echo "::error::the runtime was built with its decryptor"; exit 1; }
+          if grep -qE "[ _]edat_decrypt_file( |$)" build/host/des_host.map; then
+            echo "::error::des_host has edat_decrypt_file"; exit 1
+          fi
+          python3 tools/release/package.py check-keys --rev HEAD --ps3recomp ps3recomp --file build/host/des_host
+
+      # The libraries under their sonames, each finding the others beside it, and their licences (package.py puts
+      # the folder at the top of the Linux tarball).
+      - name: Stage the artifact
+        run: |
+          mkdir -p dist/host-linux/licenses
+          cp build/host/des_host build/host/des_host.map dist/host-linux/
+          for so in libvkd3d.so.1 libvkd3d-shader.so.1 libvkd3d-utils.so.1; do
+            cp -L "$DEPS_DIR/lib/$so" dist/host-linux/
+            patchelf --set-rpath '$ORIGIN' "dist/host-linux/$so"
+          done
+          # FFmpeg's under the names the runtime opens, the majors its headers name (libavcodec.so.62, ...).
+          for lib in avcodec avformat swresample avutil; do
+            maj=$(cat "$FFMPEG_DIR/include/lib$lib/"version*.h \
+              | sed -n "s/^#define LIB${lib^^}_VERSION_MAJOR *\([0-9]*\)$/\1/p")
+            [ -n "$maj" ] || { echo "::error::no major version for lib$lib"; exit 1; }
+            cp -L "$FFMPEG_DIR/lib/lib$lib.so.$maj" dist/host-linux/
+            patchelf --set-rpath '$ORIGIN' "dist/host-linux/lib$lib.so.$maj"
+          done
+          [ -d "$DEPS_DIR/share/licenses/vkd3d" ] || { echo "::error::no licence files for vkd3d"; exit 1; }
+          cp -r "$DEPS_DIR/share/licenses/vkd3d" dist/host-linux/licenses/
+          [ -d "$FFMPEG_DIR/share/licenses/ffmpeg" ] || { echo "::error::no licence files for ffmpeg"; exit 1; }
+          cp -r "$FFMPEG_DIR/share/licenses/ffmpeg" dist/host-linux/licenses/
+          # mbedTLS is compiled into the runtime (TLS to the online server), under Apache-2.0: its licence goes along.
+          [ -f ps3recomp/third_party/mbedtls/LICENSE ] || { echo "::error::no licence file for mbedTLS"; exit 1; }
+          mkdir -p dist/host-linux/licenses/mbedtls
+          cp ps3recomp/third_party/mbedtls/LICENSE dist/host-linux/licenses/mbedtls/
+          # SMAA (RSX_AA=2) is compiled into the runtime too, under MIT: its licence goes along.
+          [ -f ps3recomp/third_party/smaa/LICENSE.txt ] || { echo "::error::no licence file for SMAA"; exit 1; }
+          mkdir -p dist/host-linux/licenses/smaa
+          cp ps3recomp/third_party/smaa/LICENSE.txt dist/host-linux/licenses/smaa/
+          # Dobby (native plugins' hooks, port/plugin/dobby.cmake) is compiled into the Linux host too, under
+          # Apache-2.0, with TinySTL (BSD-2-Clause) in it: the licence and the notices go along, as on Windows.
+          dobby=build/host/_deps/dobby-src
+          [ -f "$dobby/LICENSE" ] || { echo "::error::no licence file for Dobby in $dobby"; exit 1; }
+          mkdir -p dist/host-linux/licenses/dobby
+          cp "$dobby/LICENSE" dist/host-linux/licenses/dobby/
+          cp port/plugin/DOBBY_NOTICES.txt dist/host-linux/licenses/dobby/
+          # The portable renderer compiles in glslang and SPIRV-Tools, with SPIRV-Headers, volk and the Vulkan headers,
+          # and the runtime SDL3: each licence goes along, from where the build took the sources, as in the Windows job.
+          src_of() {
+            local v
+            v=$(sed -n "s/^FETCHCONTENT_SOURCE_DIR_$1:[A-Z]*=//p" ps3recomp/build_split/CMakeCache.txt)
+            echo "${v:-ps3recomp/build_split/_deps/$2-src}"
+          }
+          for d in glslang:$(src_of GLSLANG glslang) spirv-tools:$(src_of SPIRV_TOOLS spirv_tools) \
+                   spirv-headers:$(src_of SPIRV_HEADERS spirv_headers) \
+                   vulkan-headers:$(src_of VULKAN_HEADERS vulkan_headers) volk:ps3recomp/third_party/volk \
+                   sdl3:$(src_of SDL3 sdl3); do
+            n=${d%%:*}; src=${d#*:}; f=
+            for c in LICENSE.txt LICENSE.md LICENSE; do [ -f "$src/$c" ] && { f=$src/$c; break; }; done
+            [ -n "$f" ] || { echo "::error::no licence file for $n in $src"; exit 1; }
+            mkdir -p "dist/host-linux/licenses/$n"
+            cp "$f" "dist/host-linux/licenses/$n/"
+            if [ -d "$src/LICENSES" ]; then cp -r "$src/LICENSES" "dist/host-linux/licenses/$n/"; fi
+          done
+          ls -laR dist/host-linux
+          find dist/host-linux -type f -exec sha256sum {} +
+
+      - name: What each file needs, self-test
+        run: python tools/ci/check_host_elf.py --self-test
+
+      - name: What each file needs (NEEDED, GLIBC_ versions, RUNPATH)
+        run: python tools/ci/check_host_elf.py --glibc 2.35 dist/host-linux
+
+      - name: Not a developer build
+        run: python tools/ci/check_release_no_dev.py dist/host-linux/des_host
+
+      # port/des_cpu_check.cpp: a processor without SSE4.1 gets a message, before anything else in the program runs.
+      - name: The check for an old processor
+        run: |
+          rc=0
+          DES_TEST_OLD_CPU=1 PS3_NO_USER_INPUT=1 dist/host-linux/des_host --program-check 2> old_cpu.txt || rc=$?
+          cat old_cpu.txt
+          [ "$rc" = 1 ] && grep -q "too old" old_cpu.txt
+          PS3_NO_USER_INPUT=1 dist/host-linux/des_host --program-check
+
+      - name: No game-derived files in the artifact
+        run: >
+          python .github/scripts/check_game_files.py --dir dist/host-linux
+          --allow .github/game-files-allow.txt --allow .github/host-files-allow.txt
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: des_host-linux-${{ github.sha }}
+          path: dist/host-linux/
+          if-no-files-found: error
+          retention-days: 14
+
+      # The switch and the core's null and vulkan tables linked in, and the switch's line for Vulkan.
+      - name: The renderer's routes in des_host
+        run: |
+          nm build/host/des_host > routes_syms.txt
+          for s in rsx_out_backend_init rsxc_route_null rsxc_route_vk rsxc_vk_start_failed; do
+            grep " $s$" routes_syms.txt || { echo "::error::des_host has no $s"; exit 1; }
+          done
+          grep -c "the new path on its Vulkan backend" build/host/des_host
+
+      # Setup's engine (tools/setup) on Linux at the glibc floor (docs/87), with Python 3.13, setup's own line (a 3.13
+      # standalone build): independent of the host above, so it runs after a failure there too. Not on a release tag.
+      - name: Setup engine tests, Python 3.13.9
+        id: setup-py
+        if: ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.13.9'
+
+      - name: Setup engine tests
+        if: ${{ !cancelled() && steps.setup-py.outcome == 'success' }}
+        working-directory: tools/setup
+        run: python -m unittest discover -s tests
+
+      - name: sccache's counts
+        if: ${{ !cancelled() && steps.sccache.outcome == 'success' }}
+        run: |
+          sccache --show-stats
+          sccache --stop-server || true
+
+      - name: Save sccache's cache
+        if: ${{ !cancelled() && steps.sccache.outcome == 'success' && github.event_name == 'push' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}/.ci-cache/sccache
+          key: sccache-host-${{ runner.os }}-${{ github.sha }}

@@ -1,0 +1,158 @@
+# Drafts a GitHub release when a version tag is pushed (docs/54): v0.1.0, or a pre-release such as v0.1.0-rc.1.
+# Nothing else starts it: no manual run, no branch push. The release stays a draft, unpublished, until the
+# maintainer reads it, signs its SHA256SUMS on their own PC (tools/release/sign_release.py, docs/105 section 7) and
+# publishes it by hand. tools/release/package.py and changelog.py do the work, and release-check.yml runs them on
+# pull requests that change them.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions:
+  contents: write   # to create the draft release
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  # des_host.exe for the player's zip and the Linux host folder for the Linux tarball, built from the tag by host.yml
+  # itself (its checks included).
+  host:
+    name: The host exe
+    uses: ./.github/workflows/host.yml
+    permissions:
+      contents: read
+
+  # The native Mac app (Apple silicon), the Mac download, built from the tag by mac-native.yml itself (its checks
+  # included: it starts and opens setup's window on GitHub's Mac). Signed ad hoc: there is no Apple account. When
+  # GitHub has no Mac for a job, that job fails with "not acquired by Runner" and this run with it: re-run its failed
+  # jobs (gh run rerun <run> --failed).
+  mac:
+    name: The Mac app
+    uses: ./.github/workflows/mac-native.yml
+    permissions:
+      contents: read
+
+  draft:
+    name: Draft the release
+    needs: [ host, mac ]
+    runs-on: ubuntu-latest
+    # The "release" environment: in the repository's settings it can require the maintainer's approval before this
+    # job runs (docs/105 section 7).
+    environment: release
+    permissions:
+      contents: write       # to create the draft release
+      id-token: write       # the attestations' signing certificate (Sigstore)
+      attestations: write   # to store them
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0   # every tag and master: the tag checks and the notes need the history
+
+      # The zip's deflate output depends on the zlib Python carries: a fixed version keeps it reproducible.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: The tag is v<VERSION>, on master, with a pinned ps3recomp release
+        run: python tools/release/package.py check-tag "$GITHUB_REF_NAME"
+
+      - name: The pin against the fork
+        run: |
+          if [ ! -f tools/release/pin_ps3recomp.py ]; then
+            echo "::error::tools/release/pin_ps3recomp.py is missing: a release needs the ps3recomp pin (docs/54)"
+            exit 1
+          fi
+          python tools/release/pin_ps3recomp.py check --remote --release
+
+      - name: Release notes
+        run: python tools/release/changelog.py --to "$GITHUB_REF_NAME" --out dist/notes.md
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: des_host-${{ github.sha }}
+          path: host
+
+      # The Linux host folder (des_host, the vkd3d and FFmpeg libraries beside it, their licences), for the Linux
+      # tarball.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: des_host-linux-${{ github.sha }}
+          path: host-linux
+
+      # The Mac app's zip (mac-native.yml's app-mac job), as a Mac player downloads it.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: mac-native-app-${{ github.sha }}
+          path: mac
+
+      - name: Package
+        run: >
+          python tools/release/package.py build --rev "$GITHUB_REF_NAME" --host host/des_host.exe
+          --linux-host host-linux --out dist
+
+      # Beside the other downloads, and in SHA256SUMS, which the attestation below and the maintainer's signature
+      # cover. It must be this tag's version (mac-native.yml packages the tag when a tag calls it).
+      - name: The Mac app
+        run: |
+          name=$(python tools/release/package.py name)   # the downloads' name (package.py's NAME)
+          want="$name-${GITHUB_REF_NAME#v}-macos.zip"
+          got=$(cd mac && ls)
+          if [ "$got" != "$want" ]; then
+            echo "::error::mac-native.yml's artifact holds \"$got\", not $want"
+            exit 1
+          fi
+          cp "mac/$want" dist/
+          (cd dist && sha256sum "$want") >> dist/SHA256SUMS
+          cat dist/SHA256SUMS
+          mkdir mac-app
+          (cd mac-app && unzip -q "../mac/$want")
+
+      - name: No game-derived files in the package
+        run: |
+          if [ ! -f .github/scripts/check_game_files.py ]; then
+            echo "::error::.github/scripts/check_game_files.py is missing: a release needs the game-file check (docs/54)"
+            exit 1
+          fi
+          python .github/scripts/check_game_files.py --dir dist/stage
+          python .github/scripts/check_game_files.py --dir host --allow .github/game-files-allow.txt \
+            --allow .github/host-files-allow.txt
+          python .github/scripts/check_game_files.py --dir host-linux --allow .github/game-files-allow.txt \
+            --allow .github/host-files-allow.txt
+          # (the app's program: des_host under the name people see, which only PRODUCT_NAME may write)
+          printf 'Contents/MacOS/%s   # the program of the Mac app, des_host (mac-native.yml)\n' \
+            "$(tr -d '\r\n' < PRODUCT_NAME)" > "$RUNNER_TEMP/mac-program-allow.txt"
+          python .github/scripts/check_game_files.py --dir mac-app --allow .github/game-files-allow.txt \
+            --allow .github/mac-app-files-allow.txt --allow "$RUNNER_TEMP/mac-program-allow.txt"
+
+      # The LGPL libraries in the downloads (FFmpeg, vkd3d) ask for their source to be offered with them. The
+      # third-party-sources release holds the exact archives host.yml built from. A version with no archive there, by
+      # the same pinned SHA-256, stops the release here (docs/54 section 8.6).
+      - name: Third-party sources
+        run: python tools/release/third_party_sources.py --check
+
+      # Build provenance for each file SHA256SUMS lists: made by this workflow from this tag. sign_release.py checks it
+      # before the maintainer signs (gh attestation verify).
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          pre=""
+          case "$TAG" in *-*) pre="--prerelease" ;; esac
+          name=$(python tools/release/package.py name)   # the downloads' name (package.py's NAME)
+          # (the title has the name people see, PRODUCT_NAME, and the files package.py's NAME, docs/130; the
+          # players' Windows and Linux downloads are there again under the earlier name, DemonsSoulsRecomp-*, for the
+          # 0.1 versions' updates)
+          gh release create "$TAG" --draft --verify-tag $pre --title "$(tr -d '\r\n' < PRODUCT_NAME) ${TAG#v}" \
+            --notes-file dist/notes.md dist/$name-*-source.zip dist/$name-*-windows.zip \
+            dist/$name-*-linux.tar.xz dist/$name-*-macos.zip dist/$name-*-symbols.zip \
+            dist/DemonsSoulsRecomp-*-windows.zip dist/DemonsSoulsRecomp-*-linux.tar.xz dist/SHA256SUMS
