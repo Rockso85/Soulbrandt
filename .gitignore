@@ -88,7 +88,3 @@ tools/ghidra/ghidra_one.txt
 /uwp/obj/
 /uwp/*.msix
 /Soulbrandt/
-# dist/ holds the public certificate; the asset tool itself is a release asset.
-!/dist/
-!/dist/*
-/dist/*.exe

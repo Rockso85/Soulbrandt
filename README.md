@@ -33,18 +33,16 @@ but have not been run. No Store distribution — this is a Developer Mode packag
 
 1. **Developer Mode.** Activate it with Microsoft's Dev Mode activation app and turn on Device
    Portal in Dev Home.
-2. **Trust the certificate.** The package is signed with a self-signed certificate,
-   `CN=SoulbrandtDev`. Upload `dist/SoulbrandtDev.cer` in Device Portal → Certificates before
-   installing; without it the console refuses the package (0x800B0109).
-3. **Prepare the drive.** Download `Soulbrandt-Tool.exe` from [Releases](../../releases) and run
+2. **Prepare the drive.** Download `Soulbrandt-Tool.exe` from [Releases](../../releases) and run
    it, give it your disc image or decrypted dump, and copy the `Soulbrandt` folder it writes to
    the root of the drive:
    `E:\Soulbrandt\PS3_GAME\...`, `E:\Soulbrandt\game\EBOOT.ELF`, `E:\Soulbrandt\manifest.json`.
    The tool decrypts the executable and the `.sdat` files locally and verifies its own output
    before it finishes.
-4. **Install the package.** Download the `.msix` from [Releases](../../releases) and add it in
-   Device Portal → Apps. No dependency packages are needed.
-5. **Launch** Soulbrandt from Dev Home. The first start compiles shaders and can sit on a black
+3. **Install the package.** Download the `.msix` from [Releases](../../releases) and add it in
+   Device Portal → Apps. No dependency packages are needed, and no certificate has to be
+   trusted first.
+4. **Launch** Soulbrandt from Dev Home. The first start compiles shaders and can sit on a black
    screen for a while.
 
 ## Where the game writes
@@ -63,7 +61,6 @@ port/      the port itself: the recompiled game's host half and the console-side
 uwp/       the UWP shell: AppxManifest.xml, src/, assets/, and the build scripts
 docs/      the project's design and investigation notes
 scripts/   build and analysis helpers
-dist/      the public signing certificate
 ```
 
 ## Build
