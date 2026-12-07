@@ -40,8 +40,7 @@ but have not been run. No Store distribution — this is a Developer Mode packag
    The tool decrypts the executable and the `.sdat` files locally and verifies its own output
    before it finishes.
 3. **Install the package.** Download the `.msix` from [Releases](../../releases) and add it in
-   Device Portal → Apps. No dependency packages are needed, and no certificate has to be
-   trusted first.
+   Device Portal → Apps. No dependency packages are needed.
 4. **Launch** Soulbrandt from Dev Home. The first start compiles shaders and can sit on a black
    screen for a while.
 
