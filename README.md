@@ -1,5 +1,7 @@
 # Soulbrandt on Xbox
 
+[![Support this port on Ko-fi](https://img.shields.io/badge/Ko--fi-support%20this%20port-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/drrockso85)
+
 Soulbrandt runs **Demon's Souls** natively on Xbox One and Xbox Series in Developer Mode: the
 PS3 game's PowerPC code is recompiled to native x64 and presented through D3D12 in a UWP app.
 No emulator and no streaming.
