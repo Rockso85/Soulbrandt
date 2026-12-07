@@ -88,6 +88,7 @@ tools/ghidra/ghidra_one.txt
 /uwp/obj/
 /uwp/*.msix
 /Soulbrandt/
-# dist/ holds only published binaries: the asset tool and the public certificate.
+# dist/ holds the public certificate; the asset tool itself is a release asset.
 !/dist/
 !/dist/*
+/dist/*.exe

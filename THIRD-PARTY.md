@@ -1,6 +1,6 @@
 # Third-party components
 
-## Carried in `dist/Soulbrandt Tool.exe`
+## Carried in `Soulbrandt-Tool.exe` (release asset, not in this repository)
 
 The asset tool is a single PyInstaller executable. Its own source is not part of this
 repository; the third-party programs it bundles are:

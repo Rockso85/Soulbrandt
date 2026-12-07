@@ -9,7 +9,7 @@ This repository is a personal fork of [Soulbrandt](https://github.com/JonathanDC
 port: the UWP shell, the UWP host half, and the console-side fixes.
 
 The package contains no game data. The disc's assets are read from your own copy of the game on
-a USB drive, prepared with the `Soulbrandt Tool` in `dist/`.
+a USB drive, prepared with the `Soulbrandt Tool` from [Releases](../../releases).
 
 ## Status
 
@@ -36,8 +36,9 @@ but have not been run. No Store distribution — this is a Developer Mode packag
 2. **Trust the certificate.** The package is signed with a self-signed certificate,
    `CN=SoulbrandtDev`. Upload `dist/SoulbrandtDev.cer` in Device Portal → Certificates before
    installing; without it the console refuses the package (0x800B0109).
-3. **Prepare the drive.** Run `dist/Soulbrandt Tool.exe`, give it your disc image or decrypted
-   dump, and copy the `Soulbrandt` folder it writes to the root of the drive:
+3. **Prepare the drive.** Download `Soulbrandt-Tool.exe` from [Releases](../../releases) and run
+   it, give it your disc image or decrypted dump, and copy the `Soulbrandt` folder it writes to
+   the root of the drive:
    `E:\Soulbrandt\PS3_GAME\...`, `E:\Soulbrandt\game\EBOOT.ELF`, `E:\Soulbrandt\manifest.json`.
    The tool decrypts the executable and the `.sdat` files locally and verifies its own output
    before it finishes.
@@ -62,7 +63,7 @@ port/      the port itself: the recompiled game's host half and the console-side
 uwp/       the UWP shell: AppxManifest.xml, src/, assets/, and the build scripts
 docs/      the project's design and investigation notes
 scripts/   build and analysis helpers
-dist/      published binaries: the asset tool and the signing certificate
+dist/      the public signing certificate
 ```
 
 ## Build
